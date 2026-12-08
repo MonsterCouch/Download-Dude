@@ -40,6 +40,16 @@ $manifestDir = Join-Path $env:LOCALAPPDATA "DownloadDude"
 New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
 $manifestPath = Join-Path $manifestDir "com.downloaddude.host.json"
 
+# Save desktop app executable path so NativeHost can auto-launch it on demand
+$appCandidates = @(
+    (Join-Path $repoRoot "src\DownloadDude.App\bin\x64\Release\net9.0-windows10.0.26100.0\DownloadDude.App.exe"),
+    (Join-Path $repoRoot "src\DownloadDude.App\bin\x64\Debug\net9.0-windows10.0.26100.0\DownloadDude.App.exe")
+)
+$appExe = $appCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($appExe) {
+    Set-Content -Path (Join-Path $manifestDir "app-path.txt") -Value $appExe -Encoding UTF8
+}
+
 $manifest = @{
     name            = "com.downloaddude.host"
     description     = "DownloadDude Chrome Native Messaging Bridge"

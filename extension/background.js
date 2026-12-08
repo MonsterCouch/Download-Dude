@@ -57,12 +57,22 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 // Intercept standard Chrome downloads and hand off to DownloadDude
+// Pauses Chrome's download immediately so DownloadDude can auto-launch if closed without creating duplicate files.
 chrome.downloads.onCreated.addListener(async (downloadItem) => {
   const url = downloadItem.finalUrl || downloadItem.url;
   if (!url || !/^https?:\/\//i.test(url)) return;
 
   const { interceptEnabled = true } = await chrome.storage.local.get(["interceptEnabled"]);
   if (!interceptEnabled) return;
+
+  // Pause immediately while NativeHost connects (or cold-launches DownloadDude)
+  let paused = false;
+  try {
+    await chrome.downloads.pause(downloadItem.id);
+    paused = true;
+  } catch {
+    // Download may have already completed if tiny
+  }
 
   const { cookieHeader, netscape } = await getCookiesForUrl(url);
   const headers = { "User-Agent": navigator.userAgent };
@@ -83,13 +93,19 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
     headers
   });
 
-  // Only cancel Chrome's native download if DownloadDude accepted it!
   if (response && response.ok) {
     try {
       await chrome.downloads.cancel(downloadItem.id);
       await chrome.downloads.erase({ id: downloadItem.id });
     } catch {
-      // Download may have already completed if tiny
+      // Already cancelled or completed
+    }
+  } else if (paused) {
+    // Fallback: resume Chrome's download so the user never loses a file if the bridge fails
+    try {
+      await chrome.downloads.resume(downloadItem.id);
+    } catch {
+      // Ignore if user already cancelled
     }
   }
 });
@@ -186,6 +202,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     if (msg.type === "ping") {
       const resp = await sendToNativeHost({ action: "ping" });
+      sendResponse(resp);
+      return;
+    }
+
+    if (msg.type === "launch_app") {
+      const resp = await sendToNativeHost({ action: "focus" });
       sendResponse(resp);
       return;
     }

@@ -9,6 +9,8 @@ namespace DownloadDude.NativeHost;
 
 internal static class Program
 {
+    private const string LaunchMutexName = @"Local\DownloadDude.AutoLaunchLock.v1";
+
     private static async Task<int> Main()
     {
         using var stdin = Console.OpenStandardInput();
@@ -41,34 +43,36 @@ internal static class Program
 
     private static async Task<IpcResponse> ForwardToDesktopAppAsync(IpcRequest request)
     {
+        // Fast probe so closed-app auto-launch triggers with minimal delay
         try
         {
-            return await NamedPipeIpcClient.SendAsync(request, timeoutMs: 1200).ConfigureAwait(false);
+            return await NamedPipeIpcClient.SendAsync(request, timeoutMs: 250).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
-            // For passive pings or background stream sniffs, don't force-launch the desktop window
+            // Passive health pings and background stream sniffs shouldn't pop open the app unprompted
             if (request.Action is "ping" or "sniffed_media")
             {
                 return new IpcResponse { Ok = false, Message = "DownloadDude desktop app is not running." };
             }
 
-            // Auto-launch DownloadDude.App and retry connecting to its Named Pipe
-            if (!TryLaunchDesktopApp())
+            // Coordinate concurrent Chrome triggers so only one process launches DownloadDude.App.exe
+            if (!EnsureDesktopAppLaunched())
             {
                 return new IpcResponse { Ok = false, Message = "DownloadDude is not running and executable was not found." };
             }
 
-            for (int i = 0; i < 15; i++)
+            // Wait up to ~10 seconds for WinUI 3 cold start + Named Pipe server startup
+            for (int i = 0; i < 35; i++)
             {
-                await Task.Delay(350).ConfigureAwait(false);
+                await Task.Delay(250).ConfigureAwait(false);
                 try
                 {
-                    return await NamedPipeIpcClient.SendAsync(request, timeoutMs: 1000).ConfigureAwait(false);
+                    return await NamedPipeIpcClient.SendAsync(request, timeoutMs: 600).ConfigureAwait(false);
                 }
                 catch (TimeoutException)
                 {
-                    // Still starting up
+                    // Still initializing
                 }
             }
 
@@ -76,15 +80,66 @@ internal static class Program
         }
     }
 
-    private static bool TryLaunchDesktopApp()
+    private static bool EnsureDesktopAppLaunched()
     {
-        var baseDir = AppContext.BaseDirectory;
-        var candidates = new List<string>
+        using var mutex = new Mutex(false, LaunchMutexName);
+        bool acquired = false;
+        try
         {
-            Path.Combine(baseDir, "DownloadDude.App.exe")
-        };
+            acquired = mutex.WaitOne(TimeSpan.FromSeconds(5));
+        }
+        catch (AbandonedMutexException)
+        {
+            acquired = true;
+        }
 
-        // Dev tree fallback: walk up to find src\DownloadDude.App\bin\...
+        try
+        {
+            // If another NativeHost already started the desktop process, don't spawn a duplicate
+            if (Process.GetProcessesByName("DownloadDude.App").Length > 0)
+                return true;
+
+            var exe = FindDesktopAppExecutable();
+            if (exe is null)
+                return false;
+
+            Process.Start(new ProcessStartInfo(exe)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(exe)!
+            });
+            return true;
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
+    private static string? FindDesktopAppExecutable()
+    {
+        var candidates = new List<string>();
+
+        // 1. Persisted path recorded by DownloadDude.App on its last run
+        var savedPathFile = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "DownloadDude",
+            "app-path.txt");
+        if (File.Exists(savedPathFile))
+        {
+            var saved = File.ReadAllText(savedPathFile).Trim();
+            if (!string.IsNullOrWhiteSpace(saved))
+                candidates.Add(saved);
+        }
+
+        // 2. Co-located executable
+        var baseDir = AppContext.BaseDirectory;
+        candidates.Add(Path.Combine(baseDir, "DownloadDude.App.exe"));
+
+        // 3. Dev tree fallback: walk up to find src\DownloadDude.App\bin\...
         var dir = new DirectoryInfo(baseDir);
         for (int i = 0; i < 7 && dir is not null; i++)
         {
@@ -93,15 +148,7 @@ internal static class Program
             dir = dir.Parent;
         }
 
-        var exe = candidates.FirstOrDefault(File.Exists);
-        if (exe is null) return false;
-
-        Process.Start(new ProcessStartInfo(exe)
-        {
-            UseShellExecute = true,
-            WorkingDirectory = Path.GetDirectoryName(exe)!
-        });
-        return true;
+        return candidates.FirstOrDefault(File.Exists);
     }
 
     private static async Task<string?> ReadNativeMessageAsync(Stream stdin)

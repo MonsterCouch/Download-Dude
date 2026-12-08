@@ -1,4 +1,5 @@
 const statusEl = document.getElementById("status");
+const launchAppBtn = document.getElementById("launchAppBtn");
 const interceptToggle = document.getElementById("interceptToggle");
 const grabPageBtn = document.getElementById("grabPageBtn");
 const grabAllLinksBtn = document.getElementById("grabAllLinksBtn");
@@ -23,10 +24,28 @@ async function init() {
     if (resp && resp.ok) {
       statusEl.textContent = "Connected to DownloadDude desktop";
       statusEl.className = "status online";
+      launchAppBtn.style.display = "none";
     } else {
-      statusEl.textContent = "Desktop app closed (auto-launches on grab)";
+      statusEl.textContent = "App closed (auto-launches on download)";
       statusEl.className = "status offline";
+      launchAppBtn.style.display = "inline-block";
     }
+  });
+
+  launchAppBtn.addEventListener("click", () => {
+    launchAppBtn.disabled = true;
+    launchAppBtn.textContent = "Opening...";
+    chrome.runtime.sendMessage({ type: "launch_app" }, (resp) => {
+      if (resp && resp.ok) {
+        statusEl.textContent = "Connected to DownloadDude desktop";
+        statusEl.className = "status online";
+        launchAppBtn.style.display = "none";
+      } else {
+        launchAppBtn.disabled = false;
+        launchAppBtn.textContent = "Open App";
+        feedbackEl.textContent = `Bridge error: ${resp?.message || "Run scripts\\register-chrome-host.ps1"}`;
+      }
+    });
   });
 
   // Load detected streams for this tab
