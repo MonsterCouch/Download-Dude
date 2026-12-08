@@ -6,6 +6,7 @@ using DownloadDude.Core.Models;
 using DownloadDude.Core.Orchestration;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,7 +16,10 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Storage.Pickers;
+using Windows.System;
+using Windows.UI.Core;
 using WinRT.Interop;
+using DispatcherQueueTimer = Microsoft.UI.Dispatching.DispatcherQueueTimer;
 
 namespace DownloadDude.App;
 
@@ -29,8 +33,10 @@ public sealed partial class MainWindow : Window
     private readonly List<GrabbedFileViewModel> _allGrabbedFiles = [];
     private readonly DispatcherQueueTimer _hoverTooltipTimer;
     private FrameworkElement? _hoveredRowElement;
-    private GrabbedFileViewModel? _hoveredGrabbedItem;
+    private object? _hoveredRowItem;
     private ToolTip? _activeHoverToolTip;
+    private int _lastGrabberCheckIndex = -1;
+    private int _lastBatchCheckIndex = -1;
 
     public MainViewModel ViewModel { get; } = new();
 
@@ -327,16 +333,122 @@ public sealed partial class MainWindow : Window
 
     private void DownloadsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (DownloadsList.SelectedItem is DownloadItemViewModel vm)
+        var selectedItems = DownloadsList.SelectedItems.OfType<DownloadItemViewModel>().ToList();
+
+        if (selectedItems.Count > 0)
         {
+            DownloadsSelectionBar.Visibility = Visibility.Visible;
+            DownloadsSelectionCountText.Text = $"{selectedItems.Count} selected";
+        }
+        else
+        {
+            DownloadsSelectionBar.Visibility = Visibility.Collapsed;
+        }
+
+        if (selectedItems.Count == 1)
+        {
+            var vm = selectedItems[0];
             ViewModel.SelectedItem = vm;
             RefreshInspector(vm);
+            InspectorPanel.Visibility = Visibility.Visible;
+        }
+        else if (selectedItems.Count > 1)
+        {
+            var primary = selectedItems[^1];
+            ViewModel.SelectedItem = primary;
+            RefreshInspector(primary);
             InspectorPanel.Visibility = Visibility.Visible;
         }
         else
         {
             ViewModel.SelectedItem = null;
             InspectorPanel.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private async void DownloadsList_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.A && IsCtrlPressed())
+        {
+            DownloadsList.SelectAll();
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Delete && DownloadsList.SelectedItems.Count > 0)
+        {
+            e.Handled = true;
+            await DeleteSelectedDownloadsAsync();
+        }
+    }
+
+    private async void SelectedResume_Click(object sender, RoutedEventArgs e)
+    {
+        var items = DownloadsList.SelectedItems.OfType<DownloadItemViewModel>().ToList();
+        foreach (var vm in items)
+            await _manager.ResumeAsync(vm.Id);
+    }
+
+    private async void SelectedPause_Click(object sender, RoutedEventArgs e)
+    {
+        var items = DownloadsList.SelectedItems.OfType<DownloadItemViewModel>().ToList();
+        foreach (var vm in items)
+            await _manager.PauseAsync(vm.Id);
+    }
+
+    private void MoveToQueueFlyout_Opening(object sender, object e)
+    {
+        MoveToQueueFlyout.Items.Clear();
+        foreach (var queue in _manager.GetAllQueues())
+        {
+            var mi = new MenuFlyoutItem { Text = queue.Name, Tag = queue.Id };
+            mi.Click += async (s, _) =>
+            {
+                if (s is not MenuFlyoutItem { Tag: string qId }) return;
+                var selected = DownloadsList.SelectedItems.OfType<DownloadItemViewModel>().ToList();
+                foreach (var vm in selected)
+                    await _manager.MoveToQueueAsync(vm.Id, qId);
+                ShowBanner("Moved to Queue", $"Moved {selected.Count} download(s) to '{queue.Name}'.", InfoBarSeverity.Success);
+            };
+            MoveToQueueFlyout.Items.Add(mi);
+        }
+    }
+
+    private async void SelectedDelete_Click(object sender, RoutedEventArgs e) => await DeleteSelectedDownloadsAsync();
+
+    private void SelectedClear_Click(object sender, RoutedEventArgs e) => DownloadsList.SelectedItems.Clear();
+
+    private async Task DeleteSelectedDownloadsAsync()
+    {
+        var selected = DownloadsList.SelectedItems.OfType<DownloadItemViewModel>().ToList();
+        if (selected.Count == 0) return;
+
+        var deleteFileCheck = new CheckBox { Content = "Also delete downloaded files from disk", IsChecked = false };
+        var summary = selected.Count == 1
+            ? selected[0].FileName
+            : $"{selected.Count} selected downloads";
+
+        var dialog = new ContentDialog
+        {
+            Title = $"Remove {selected.Count} Download{(selected.Count == 1 ? "" : "s")}?",
+            Content = new StackPanel
+            {
+                Spacing = 8,
+                Children =
+                {
+                    new TextBlock { Text = summary, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap },
+                    deleteFileCheck
+                }
+            },
+            PrimaryButtonText = "Remove",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Content.XamlRoot
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        {
+            bool deleteDisk = deleteFileCheck.IsChecked == true;
+            foreach (var vm in selected)
+                await _manager.RemoveAsync(vm.Id, deleteFileOnDisk: deleteDisk);
         }
     }
 
@@ -666,6 +778,70 @@ public sealed partial class MainWindow : Window
     private void BatchClearPreview_Click(object sender, RoutedEventArgs e)
     {
         ViewModel.BatchPreviewItems.Clear();
+        _lastBatchCheckIndex = -1;
+        UpdateBatchSummary();
+    }
+
+    private void BatchPreviewList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        int count = BatchPreviewList.SelectedItems.Count;
+        var vis = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        BatchCheckHighlightedBtn.Visibility = vis;
+        BatchUncheckHighlightedBtn.Visibility = vis;
+        if (count > 0)
+        {
+            BatchCheckHighlightedBtn.Content = $"Check ({count})";
+            BatchUncheckHighlightedBtn.Content = $"Uncheck ({count})";
+        }
+    }
+
+    private void BatchPreviewList_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.A && IsCtrlPressed())
+        {
+            BatchPreviewList.SelectAll();
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Space && BatchPreviewList.SelectedItems.Count > 0)
+        {
+            var items = BatchPreviewList.SelectedItems.OfType<BatchPreviewItemViewModel>().ToList();
+            bool targetState = items.Any(i => !i.IsSelected);
+            foreach (var item in items) item.IsSelected = targetState;
+            UpdateBatchSummary();
+            e.Handled = true;
+        }
+    }
+
+    private void BatchCheckHighlighted_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in BatchPreviewList.SelectedItems.OfType<BatchPreviewItemViewModel>())
+            item.IsSelected = true;
+        UpdateBatchSummary();
+    }
+
+    private void BatchUncheckHighlighted_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in BatchPreviewList.SelectedItems.OfType<BatchPreviewItemViewModel>())
+            item.IsSelected = false;
+        UpdateBatchSummary();
+    }
+
+    private void BatchItemCheck_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not CheckBox { Tag: BatchPreviewItemViewModel vm }) return;
+        int idx = ViewModel.BatchPreviewItems.IndexOf(vm);
+        if (idx < 0) return;
+
+        if (IsShiftPressed() && _lastBatchCheckIndex >= 0 && _lastBatchCheckIndex < ViewModel.BatchPreviewItems.Count)
+        {
+            bool target = vm.IsSelected;
+            int start = Math.Min(_lastBatchCheckIndex, idx);
+            int end = Math.Max(_lastBatchCheckIndex, idx);
+            for (int i = start; i <= end; i++)
+                ViewModel.BatchPreviewItems[i].IsSelected = target;
+        }
+
+        _lastBatchCheckIndex = idx;
         UpdateBatchSummary();
     }
 
@@ -748,44 +924,72 @@ public sealed partial class MainWindow : Window
         };
     }
 
-    private void GrabberRow_PointerEntered(object sender, PointerRoutedEventArgs e)
+    private void FileRow_PointerEntered(object sender, PointerRoutedEventArgs e)
     {
         DismissHoverTooltip();
-        if (sender is FrameworkElement fe && fe.Tag is GrabbedFileViewModel vm)
+        if (sender is FrameworkElement fe && fe.Tag is not null)
         {
             _hoveredRowElement = fe;
-            _hoveredGrabbedItem = vm;
+            _hoveredRowItem = fe.Tag;
             _hoverTooltipTimer.Start();
         }
     }
 
-    private void GrabberRow_PointerExited(object sender, PointerRoutedEventArgs e)
+    private void FileRow_PointerExited(object sender, PointerRoutedEventArgs e)
     {
         DismissHoverTooltip();
     }
 
     private void HoverTooltipTimer_Tick(DispatcherQueueTimer sender, object args)
     {
-        if (_hoveredRowElement is null || _hoveredGrabbedItem is null || !_hoveredRowElement.IsLoaded)
+        if (_hoveredRowElement is null || _hoveredRowItem is null || !_hoveredRowElement.IsLoaded)
             return;
 
-        var content = new StackPanel { Spacing = 4, MaxWidth = 520 };
+        string title;
+        string? subtitle;
+        string url;
+
+        switch (_hoveredRowItem)
+        {
+            case GrabbedFileViewModel g:
+                title = g.FileName;
+                subtitle = $"Folder: {g.RelativePath}";
+                url = g.Url;
+                break;
+            case BatchPreviewItemViewModel b:
+                title = b.FileName;
+                subtitle = null;
+                url = b.Url;
+                break;
+            case DownloadItemViewModel d:
+                title = d.FileName;
+                subtitle = $"Saved to: {d.Model.FullPath}";
+                url = d.Url;
+                break;
+            default:
+                return;
+        }
+
+        var content = new StackPanel { Spacing = 4, MaxWidth = 540 };
         content.Children.Add(new TextBlock
         {
-            Text = _hoveredGrabbedItem.FileName,
+            Text = title,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             TextWrapping = TextWrapping.Wrap
         });
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            content.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 11,
+                Opacity = 0.8,
+                TextWrapping = TextWrapping.Wrap
+            });
+        }
         content.Children.Add(new TextBlock
         {
-            Text = $"Folder: {_hoveredGrabbedItem.RelativePath}",
-            FontSize = 11,
-            Opacity = 0.8,
-            TextWrapping = TextWrapping.Wrap
-        });
-        content.Children.Add(new TextBlock
-        {
-            Text = _hoveredGrabbedItem.Url,
+            Text = url,
             FontSize = 11,
             Opacity = 0.75,
             TextWrapping = TextWrapping.Wrap
@@ -814,8 +1018,73 @@ public sealed partial class MainWindow : Window
             ToolTipService.SetToolTip(_hoveredRowElement, null);
             _hoveredRowElement = null;
         }
-        _hoveredGrabbedItem = null;
+        _hoveredRowItem = null;
     }
+
+    private void GrabberList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        int count = GrabberList.SelectedItems.Count;
+        var vis = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        GrabberCheckHighlightedBtn.Visibility = vis;
+        GrabberUncheckHighlightedBtn.Visibility = vis;
+        if (count > 0)
+        {
+            GrabberCheckHighlightedBtn.Content = $"Check ({count})";
+            GrabberUncheckHighlightedBtn.Content = $"Uncheck ({count})";
+        }
+    }
+
+    private void GrabberList_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.A && IsCtrlPressed())
+        {
+            GrabberList.SelectAll();
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Space && GrabberList.SelectedItems.Count > 0)
+        {
+            var items = GrabberList.SelectedItems.OfType<GrabbedFileViewModel>().ToList();
+            bool targetState = items.Any(i => !i.IsSelected);
+            foreach (var item in items) item.IsSelected = targetState;
+            e.Handled = true;
+        }
+    }
+
+    private void GrabberCheckHighlighted_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in GrabberList.SelectedItems.OfType<GrabbedFileViewModel>())
+            item.IsSelected = true;
+    }
+
+    private void GrabberUncheckHighlighted_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (var item in GrabberList.SelectedItems.OfType<GrabbedFileViewModel>())
+            item.IsSelected = false;
+    }
+
+    private void GrabberItemCheck_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not CheckBox { Tag: GrabbedFileViewModel vm }) return;
+        int idx = ViewModel.GrabbedFiles.IndexOf(vm);
+        if (idx < 0) return;
+
+        if (IsShiftPressed() && _lastGrabberCheckIndex >= 0 && _lastGrabberCheckIndex < ViewModel.GrabbedFiles.Count)
+        {
+            bool target = vm.IsSelected;
+            int start = Math.Min(_lastGrabberCheckIndex, idx);
+            int end = Math.Max(_lastGrabberCheckIndex, idx);
+            for (int i = start; i <= end; i++)
+                ViewModel.GrabbedFiles[i].IsSelected = target;
+        }
+
+        _lastGrabberCheckIndex = idx;
+    }
+
+    private static bool IsShiftPressed() =>
+        InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+
+    private static bool IsCtrlPressed() =>
+        InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
 
     private void GrabberTemplate_Changed(object sender, SelectionChangedEventArgs e)
     {
@@ -838,6 +1107,7 @@ public sealed partial class MainWindow : Window
 
         _allGrabbedFiles.Clear();
         ViewModel.GrabbedFiles.Clear();
+        _lastGrabberCheckIndex = -1;
         GrabberFoundSummary.Text = "0 files discovered";
         GrabberStartBtn.IsEnabled = false;
         GrabberStopBtn.IsEnabled = true;
@@ -912,6 +1182,7 @@ public sealed partial class MainWindow : Window
 
     private void GrabberFilterBox_TextChanged(object sender, TextChangedEventArgs e)
     {
+        _lastGrabberCheckIndex = -1;
         var query = GrabberFilterBox.Text;
         ViewModel.GrabbedFiles.Clear();
         foreach (var f in _allGrabbedFiles.Where(f => MatchesGrabberFilter(f, query)))

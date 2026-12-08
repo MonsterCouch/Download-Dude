@@ -106,8 +106,9 @@
                 <InfoBar x:Name="StatusBanner" VerticalAlignment="Top" IsOpen="False" Canvas.ZIndex="20" Margin="0,0,0,8" />
 
                 <!-- VIEW 1: DOWNLOADS -->
-                <Grid x:Name="DownloadsPanel" RowSpacing="12">
+                <Grid x:Name="DownloadsPanel" RowSpacing="10">
                     <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                         <RowDefinition Height="Auto" />
@@ -181,13 +182,46 @@
                         </StackPanel>
                     </Grid>
 
+                    <!-- Multi-Selection Bulk Action Bar (Shift+Click / Ctrl+Click / Ctrl+A) -->
+                    <Border x:Name="DownloadsSelectionBar" Grid.Row="1"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{StaticResource DudeAccentBlue}"
+                            BorderThickness="1" CornerRadius="8" Padding="10,6"
+                            Visibility="Collapsed">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <Border Background="{StaticResource DudeAccentBlue}" CornerRadius="4" Padding="7,2">
+                                    <TextBlock x:Name="DownloadsSelectionCountText" Text="0 selected" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                                </Border>
+                                <TextBlock Text="Tip: Shift+Click for range, Ctrl+Click to toggle, Ctrl+A for all, Del to remove"
+                                           FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                <Button Content="Resume" FontSize="12" Padding="9,4" Click="SelectedResume_Click" />
+                                <Button Content="Pause" FontSize="12" Padding="9,4" Click="SelectedPause_Click" />
+                                <DropDownButton x:Name="MoveSelectedToQueueBtn" Content="Move to Queue" FontSize="12" Padding="9,4">
+                                    <DropDownButton.Flyout>
+                                        <MenuFlyout x:Name="MoveToQueueFlyout" Opening="MoveToQueueFlyout_Opening" />
+                                    </DropDownButton.Flyout>
+                                </DropDownButton>
+                                <Button Content="Delete" FontSize="12" Padding="9,4" Click="SelectedDelete_Click" />
+                                <Button Content="Clear Selection" FontSize="12" Padding="9,4" Click="SelectedClear_Click" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
                     <!-- Downloads List -->
-                    <Grid Grid.Row="1">
+                    <Grid Grid.Row="2">
                         <ListView
                             x:Name="DownloadsList"
                             ItemsSource="{x:Bind ViewModel.FilteredItems}"
-                            SelectionMode="Single"
-                            SelectionChanged="DownloadsList_SelectionChanged">
+                            SelectionMode="Extended"
+                            SelectionChanged="DownloadsList_SelectionChanged"
+                            KeyDown="DownloadsList_KeyDown">
                             <ListView.ItemContainerStyle>
                                 <Style TargetType="ListViewItem">
                                     <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -200,7 +234,10 @@
                                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                             BorderThickness="1"
                                             CornerRadius="8"
-                                            Padding="12,10">
+                                            Padding="12,10"
+                                            Tag="{x:Bind}"
+                                            PointerEntered="FileRow_PointerEntered"
+                                            PointerExited="FileRow_PointerExited">
                                         <Grid ColumnSpacing="12" RowSpacing="6">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="36" />
@@ -292,7 +329,7 @@
                     </Grid>
 
                     <!-- IDM-Style Segment Inspector Drawer -->
-                    <Border x:Name="InspectorPanel" Grid.Row="2"
+                    <Border x:Name="InspectorPanel" Grid.Row="3"
                             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                             BorderThickness="1" CornerRadius="8" Padding="14,10"
@@ -414,13 +451,21 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBlock x:Name="BatchPreviewSummary" Text="0 URLs in batch preview" FontWeight="SemiBold" VerticalAlignment="Center" />
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                    <Button x:Name="BatchCheckHighlightedBtn" Content="Check Highlighted" FontSize="12" Padding="8,4"
+                                            Visibility="Collapsed" Click="BatchCheckHighlighted_Click" />
+                                    <Button x:Name="BatchUncheckHighlightedBtn" Content="Uncheck Highlighted" FontSize="12" Padding="8,4"
+                                            Visibility="Collapsed" Click="BatchUncheckHighlighted_Click" />
                                     <Button Content="Select All" FontSize="12" Padding="8,4" Click="BatchSelectAll_Click" />
                                     <Button Content="Deselect All" FontSize="12" Padding="8,4" Click="BatchDeselectAll_Click" />
                                     <Button Content="Clear" FontSize="12" Padding="8,4" Click="BatchClearPreview_Click" />
                                 </StackPanel>
                             </Grid>
 
-                            <ListView Grid.Row="1" ItemsSource="{x:Bind ViewModel.BatchPreviewItems}" SelectionMode="None">
+                            <ListView x:Name="BatchPreviewList" Grid.Row="1"
+                                      ItemsSource="{x:Bind ViewModel.BatchPreviewItems}"
+                                      SelectionMode="Extended"
+                                      SelectionChanged="BatchPreviewList_SelectionChanged"
+                                      KeyDown="BatchPreviewList_KeyDown">
                                 <ListView.ItemContainerStyle>
                                     <Style TargetType="ListViewItem">
                                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -430,13 +475,16 @@
                                 </ListView.ItemContainerStyle>
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="vm:BatchPreviewItemViewModel">
-                                        <Grid ColumnSpacing="10">
+                                        <Grid ColumnSpacing="10" Background="Transparent" Tag="{x:Bind}"
+                                              PointerEntered="FileRow_PointerEntered"
+                                              PointerExited="FileRow_PointerExited">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
-                                                <ColumnDefinition Width="220" />
+                                                <ColumnDefinition Width="240" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
-                                            <CheckBox IsChecked="{x:Bind IsSelected, Mode=TwoWay}" MinWidth="28" />
+                                            <CheckBox IsChecked="{x:Bind IsSelected, Mode=TwoWay}" Tag="{x:Bind}"
+                                                      Click="BatchItemCheck_Click" MinWidth="28" />
                                             <TextBlock Grid.Column="1" Text="{x:Bind FileName}" FontWeight="SemiBold"
                                                        TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                             <TextBlock Grid.Column="2" Text="{x:Bind Url}" FontSize="12"
@@ -569,6 +617,10 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBlock x:Name="GrabberFoundSummary" Text="0 files discovered" FontWeight="SemiBold" VerticalAlignment="Center" />
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                    <Button x:Name="GrabberCheckHighlightedBtn" Content="Check Highlighted" FontSize="12" Padding="8,4"
+                                            Visibility="Collapsed" Click="GrabberCheckHighlighted_Click" />
+                                    <Button x:Name="GrabberUncheckHighlightedBtn" Content="Uncheck Highlighted" FontSize="12" Padding="8,4"
+                                            Visibility="Collapsed" Click="GrabberUncheckHighlighted_Click" />
                                     <TextBox x:Name="GrabberFilterBox" Width="170" PlaceholderText="Filter results..." TextChanged="GrabberFilterBox_TextChanged" />
                                     <Button Content="Select All" FontSize="12" Padding="8,4" Click="GrabberSelectAll_Click" />
                                     <Button Content="Deselect All" FontSize="12" Padding="8,4" Click="GrabberDeselectAll_Click" />
@@ -617,7 +669,11 @@
                                 </Grid>
                             </Border>
 
-                            <ListView Grid.Row="2" ItemsSource="{x:Bind ViewModel.GrabbedFiles}" SelectionMode="None"
+                            <ListView x:Name="GrabberList" Grid.Row="2"
+                                      ItemsSource="{x:Bind ViewModel.GrabbedFiles}"
+                                      SelectionMode="Extended"
+                                      SelectionChanged="GrabberList_SelectionChanged"
+                                      KeyDown="GrabberList_KeyDown"
                                       ScrollViewer.HorizontalScrollBarVisibility="Auto"
                                       ScrollViewer.HorizontalScrollMode="Enabled">
                                 <ListView.ItemContainerStyle>
@@ -631,8 +687,8 @@
                                     <DataTemplate x:DataType="vm:GrabbedFileViewModel">
                                         <Grid Background="Transparent"
                                               Tag="{x:Bind}"
-                                              PointerEntered="GrabberRow_PointerEntered"
-                                              PointerExited="GrabberRow_PointerExited">
+                                              PointerEntered="FileRow_PointerEntered"
+                                              PointerExited="FileRow_PointerExited">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="34" />
                                                 <ColumnDefinition Width="Auto" />
@@ -643,7 +699,8 @@
                                                 <ColumnDefinition Width="10" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
-                                            <CheckBox Grid.Column="0" IsChecked="{x:Bind IsSelected, Mode=TwoWay}" MinWidth="28" />
+                                            <CheckBox Grid.Column="0" IsChecked="{x:Bind IsSelected, Mode=TwoWay}" Tag="{x:Bind}"
+                                                      Click="GrabberItemCheck_Click" MinWidth="28" />
                                             <Border Grid.Column="1" Width="{x:Bind Columns.TypeWidth, Mode=OneWay}" VerticalAlignment="Center">
                                                 <Border Background="{StaticResource DudeAccentBlue}" CornerRadius="4" Padding="5,1" HorizontalAlignment="Left">
                                                     <TextBlock Text="{x:Bind ExtensionBadge}" FontSize="10" FontWeight="Bold" Foreground="White" />
