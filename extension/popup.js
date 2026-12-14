@@ -25,6 +25,11 @@ async function init() {
       statusEl.textContent = "Connected to DownloadDude desktop";
       statusEl.className = "status online";
       launchAppBtn.style.display = "none";
+    } else if (resp?.message && /native messaging host not found|forbidden/i.test(resp.message)) {
+      statusEl.textContent = "Native host not registered! Run register-chrome-host.ps1";
+      statusEl.className = "status offline";
+      feedbackEl.textContent = `Extension ID: ${chrome.runtime.id}`;
+      launchAppBtn.style.display = "none";
     } else {
       statusEl.textContent = "App closed (auto-launches on download)";
       statusEl.className = "status offline";

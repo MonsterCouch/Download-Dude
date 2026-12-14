@@ -130,7 +130,7 @@ internal static class Program
             "app-path.txt");
         if (File.Exists(savedPathFile))
         {
-            var saved = File.ReadAllText(savedPathFile).Trim();
+            var saved = File.ReadAllText(savedPathFile).Trim('\uFEFF', ' ', '\t', '\r', '\n', '"');
             if (!string.IsNullOrWhiteSpace(saved))
                 candidates.Add(saved);
         }
