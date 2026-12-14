@@ -41,9 +41,9 @@ public sealed partial class DownloadItemViewModel : ObservableObject
     [ObservableProperty] public partial SolidColorBrush StatusBadgeBrush { get; set; } = BrushQueued;
 
     public List<DownloadSegment> Segments { get; private set; } = [];
-    public long? TotalBytes => Model.TotalBytes;
-    public long DownloadedBytes => Model.DownloadedBytes;
-    public double SpeedBytesPerSec => Model.SpeedBytesPerSec;
+    public long? TotalBytes { get; private set; }
+    public long DownloadedBytes { get; private set; }
+    public double SpeedBytesPerSec { get; private set; }
 
     public DownloadItemViewModel(DownloadItem item)
     {
@@ -55,6 +55,10 @@ public sealed partial class DownloadItemViewModel : ObservableObject
     public void UpdateFrom(DownloadItem item)
     {
         Model = item;
+        TotalBytes = item.TotalBytes;
+        DownloadedBytes = item.DownloadedBytes;
+        SpeedBytesPerSec = item.SpeedBytesPerSec;
+
         FileName = item.FileName;
         Url = item.Url;
         SaveDirectory = item.SaveDirectory;
@@ -77,13 +81,17 @@ public sealed partial class DownloadItemViewModel : ObservableObject
             ? FormatHelper.FormatEta(item.EtaSeconds)
             : "—";
 
+        var pctText = item.ProgressPercent is > 0 and < 1.0
+            ? $"{item.ProgressPercent:0.00}%"
+            : $"{item.ProgressPercent:0.0}%";
+
         StatusText = item.Status switch
         {
             DownloadStatus.Queued => "Queued",
             DownloadStatus.Probing => "Connecting",
-            DownloadStatus.Downloading => $"{item.ProgressPercent:0.0}%",
+            DownloadStatus.Downloading => pctText,
             DownloadStatus.Merging => "Merging",
-            DownloadStatus.Paused => $"Paused ({item.ProgressPercent:0.0}%)",
+            DownloadStatus.Paused => $"Paused ({pctText})",
             DownloadStatus.Completed => "Completed",
             DownloadStatus.Failed => "Failed",
             DownloadStatus.Cancelled => "Cancelled",

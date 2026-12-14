@@ -214,6 +214,81 @@ public sealed class CoreEngineTests : IDisposable
         Assert.Equal("echo:add_download:https://example.com/file.zip", resp.Message);
     }
 
+    [Fact]
+    public async Task ManagerSegmentedDownload_OverMultipleProgressTicks_ContinuouslyAdvancesAndCompletes()
+    {
+        // Regression test for the bug where HandleProgress replaced item.Segments with a cloned snapshot
+        // after the first 150ms tick, freezing all progress meters and breaking completion!
+        var payload = CreateDeterministicPayload(3 * 1024 * 1024);
+        var expectedHash = SHA256.HashData(payload);
+        using var handler = new SimulatedHttpHandler(payload, supportsRange: true, perChunkDelayMs: 35);
+        using var http = new HttpClient(handler);
+        var dbPath = Path.Combine(_tempDir, "progress_regression.db");
+
+        using var manager = new DownloadManagerService(dbPath, http);
+        await manager.InitializeAsync();
+        await manager.UpdateSettingsAsync(new AppSettings
+        {
+            DefaultDownloadDirectory = _tempDir,
+            AutoCategorizeFolders = false,
+            MaxConnectionsPerDownload = 6,
+            MaxConcurrentDownloads = 2
+        });
+
+        var observedBytes = new List<long>();
+        var doneTcs = new TaskCompletionSource<DownloadItem>();
+        manager.ItemUpdated += snap =>
+        {
+            if (snap.Status == DownloadStatus.Downloading && snap.DownloadedBytes > 0)
+            {
+                lock (observedBytes)
+                {
+                    if (observedBytes.Count == 0 || observedBytes[^1] != snap.DownloadedBytes)
+                        observedBytes.Add(snap.DownloadedBytes);
+                }
+            }
+            if (snap.Status is DownloadStatus.Completed or DownloadStatus.Failed)
+                doneTcs.TrySetResult(snap);
+        };
+
+        var added = await manager.EnqueueAsync(new DownloadRequest
+        {
+            Url = "https://test.local/model.gguf",
+            FileName = "model.gguf"
+        });
+
+        var completed = await doneTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(DownloadStatus.Completed, completed.Status);
+        Assert.True(observedBytes.Count >= 3, $"Expected >=3 distinct live progress ticks, got {observedBytes.Count}");
+        Assert.True(observedBytes[^1] > observedBytes[0], "Progress bytes must advance past the first 150ms tick");
+        Assert.False(File.Exists(SegmentedHttpDownloader.GetWorkingPath(completed)), ".ddpart file should be renamed on completion");
+        Assert.Equal(expectedHash, SHA256.HashData(await File.ReadAllBytesAsync(completed.FullPath)));
+    }
+
+    [Fact]
+    public void SparseAllocation_Large24GBHighOffsetWrite_CompletesInstantlyWithoutZeroFill()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var sparsePath = Path.Combine(_tempDir, "virtual_24gb.ddpart");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        using (var handle = File.OpenHandle(sparsePath, FileMode.Create, FileAccess.Write, FileShare.Read, FileOptions.Asynchronous))
+        {
+            bool sparseOk = SparseFileHelper.TrySetSparse(handle, enable: true);
+            Assert.True(sparseOk, "Expected NTFS sparse file support on Windows drive");
+
+            const long size24Gb = 24L * 1024 * 1024 * 1024;
+            const long highOffset = 21L * 1024 * 1024 * 1024;
+            RandomAccess.SetLength(handle, size24Gb);
+            RandomAccess.Write(handle, new byte[65536], highOffset);
+        }
+
+        sw.Stop();
+        File.Delete(sparsePath);
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"Sparse high-offset write took {sw.ElapsedMilliseconds}ms (expected instant, no zero-fill!)");
+    }
+
     private static byte[] CreateDeterministicPayload(int size, int seed = 42)
     {
         var data = new byte[size];

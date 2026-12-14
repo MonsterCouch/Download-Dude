@@ -49,6 +49,35 @@ public sealed class DownloadItem
 
     public string FullPath => Path.Combine(SaveDirectory, FileName);
 
+    public DownloadItem CloneSnapshot() => new()
+    {
+        Id = Id,
+        QueueId = QueueId,
+        Url = Url,
+        FinalUrl = FinalUrl,
+        FileName = FileName,
+        SaveDirectory = SaveDirectory,
+        Category = Category,
+        Kind = Kind,
+        Status = Status,
+        TotalBytes = TotalBytes,
+        DownloadedBytes = DownloadedBytes,
+        SpeedBytesPerSec = SpeedBytesPerSec,
+        EtaSeconds = EtaSeconds,
+        SupportsRange = SupportsRange,
+        ETag = ETag,
+        LastModified = LastModified,
+        MaxConnections = MaxConnections,
+        YtDlpFormatId = YtDlpFormatId,
+        CookiesNetscape = CookiesNetscape,
+        Headers = new Dictionary<string, string>(Headers, StringComparer.OrdinalIgnoreCase),
+        Segments = Segments.Select(s => s.Clone()).ToList(),
+        ErrorMessage = ErrorMessage,
+        StatusDetail = StatusDetail,
+        CreatedAtUtc = CreatedAtUtc,
+        CompletedAtUtc = CompletedAtUtc
+    };
+
     public double ProgressPercent
     {
         get

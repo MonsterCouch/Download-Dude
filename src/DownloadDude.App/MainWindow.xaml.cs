@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using DownloadDude.App.ViewModels;
@@ -32,6 +33,11 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _grabberCts;
     private readonly List<GrabbedFileViewModel> _allGrabbedFiles = [];
     private readonly DispatcherQueueTimer _hoverTooltipTimer;
+    private readonly DispatcherQueueTimer _uiFlushTimer;
+    private readonly ConcurrentDictionary<string, DownloadItem> _pendingItemUpdates = new();
+    private readonly ConcurrentQueue<GrabbedFileItem> _pendingGrabberFiles = new();
+    private volatile SiteGrabberProgress? _latestGrabberProgress;
+    private volatile bool _queuesUiDirty;
     private FrameworkElement? _hoveredRowElement;
     private object? _hoveredRowItem;
     private ToolTip? _activeHoverToolTip;
@@ -53,6 +59,14 @@ public sealed partial class MainWindow : Window
         _hoverTooltipTimer.Interval = TimeSpan.FromSeconds(1);
         _hoverTooltipTimer.IsRepeating = false;
         _hoverTooltipTimer.Tick += HoverTooltipTimer_Tick;
+
+        // Single coalesced UI flush timer prevents DispatcherQueue starvation during
+        // high-frequency progress updates or 2,000-file Site Grabber crawls.
+        _uiFlushTimer = DispatcherQueue.CreateTimer();
+        _uiFlushTimer.Interval = TimeSpan.FromMilliseconds(150);
+        _uiFlushTimer.IsRepeating = true;
+        _uiFlushTimer.Tick += UiFlushTimer_Tick;
+        _uiFlushTimer.Start();
 
         _manager.ItemAdded += OnManagerItemAdded;
         _manager.ItemUpdated += OnManagerItemUpdated;
@@ -208,38 +222,77 @@ public sealed partial class MainWindow : Window
 
     private void OnManagerItemAdded(DownloadItem item)
     {
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            ViewModel.AddOrUpdate(item);
-            RefreshQueueSelectors();
-            UpdateEmptyState();
-        });
+        _pendingItemUpdates[item.Id] = item;
+        _queuesUiDirty = true;
     }
 
     private void OnManagerItemUpdated(DownloadItem item)
     {
-        DispatcherQueue.TryEnqueue(() =>
+        _pendingItemUpdates[item.Id] = item;
+        if (item.Status is DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Paused)
+            _queuesUiDirty = true;
+    }
+
+    private void UiFlushTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        bool anyItemChanged = false;
+        foreach (var key in _pendingItemUpdates.Keys.ToArray())
         {
-            var vm = ViewModel.AddOrUpdate(item);
-            if (ViewModel.SelectedItem?.Id == vm.Id)
-                RefreshInspector(vm);
+            if (_pendingItemUpdates.TryRemove(key, out var snap))
+            {
+                var vm = ViewModel.AddOrUpdate(snap);
+                if (ViewModel.SelectedItem?.Id == vm.Id)
+                    RefreshInspector(vm);
+                anyItemChanged = true;
+            }
+        }
+
+        if (anyItemChanged)
             UpdateEmptyState();
-        });
+
+        if (_queuesUiDirty)
+        {
+            _queuesUiDirty = false;
+            RefreshQueueSelectors();
+        }
+
+        // Batch-drain Site Grabber discoveries so huge crawls stay 60fps
+        int addedGrabber = 0;
+        var filterQuery = GrabberFilterBox.Text;
+        while (addedGrabber < 200 && _pendingGrabberFiles.TryDequeue(out var file))
+        {
+            var vm = new GrabbedFileViewModel(file, ViewModel.GrabberColumns);
+            _allGrabbedFiles.Add(vm);
+            if (MatchesGrabberFilter(vm, filterQuery))
+                ViewModel.GrabbedFiles.Add(vm);
+            addedGrabber++;
+        }
+
+        if (addedGrabber > 0)
+            GrabberFoundSummary.Text = $"{_allGrabbedFiles.Count} file{(_allGrabbedFiles.Count == 1 ? "" : "s")} discovered";
+
+        var prog = _latestGrabberProgress;
+        if (prog is not null)
+        {
+            _latestGrabberProgress = null;
+            GrabberStatusText.Text = $"Crawled {prog.PagesCrawled} pages ({prog.PagesQueued} queued)  •  {prog.FilesFound} files  •  {prog.CurrentPageUrl}";
+        }
     }
 
     private void OnManagerItemRemoved(string id)
     {
+        _pendingItemUpdates.TryRemove(id, out _);
         DispatcherQueue.TryEnqueue(() =>
         {
             ViewModel.Remove(id);
-            RefreshQueueSelectors();
+            _queuesUiDirty = true;
             if (ViewModel.SelectedItem is null)
                 InspectorPanel.Visibility = Visibility.Collapsed;
             UpdateEmptyState();
         });
     }
 
-    private void OnQueuesChanged() => DispatcherQueue.TryEnqueue(RefreshQueueSelectors);
+    private void OnQueuesChanged() => _queuesUiDirty = true;
 
     private void OnQueueCompleted(DownloadQueue queue)
     {
@@ -1133,28 +1186,17 @@ public sealed partial class MainWindow : Window
 
         try
         {
+            while (_pendingGrabberFiles.TryDequeue(out _)) { }
+            _latestGrabberProgress = null;
+
             await _grabberEngine.CrawlAsync(
                 options,
-                onFileFound: file =>
-                {
-                    DispatcherQueue.TryEnqueue(() =>
-                    {
-                        var vm = new GrabbedFileViewModel(file, ViewModel.GrabberColumns);
-                        _allGrabbedFiles.Add(vm);
-                        if (MatchesGrabberFilter(vm, GrabberFilterBox.Text))
-                            ViewModel.GrabbedFiles.Add(vm);
-                        GrabberFoundSummary.Text = $"{_allGrabbedFiles.Count} file{(_allGrabbedFiles.Count == 1 ? "" : "s")} discovered";
-                    });
-                },
-                onProgress: prog =>
-                {
-                    DispatcherQueue.TryEnqueue(() =>
-                    {
-                        GrabberStatusText.Text = $"Crawled {prog.PagesCrawled} pages ({prog.PagesQueued} queued)  •  {prog.FilesFound} files  •  {prog.CurrentPageUrl}";
-                    });
-                },
+                onFileFound: file => _pendingGrabberFiles.Enqueue(file),
+                onProgress: prog => _latestGrabberProgress = prog,
                 _grabberCts.Token);
 
+            // Flush any remaining queued items immediately on completion
+            UiFlushTimer_Tick(_uiFlushTimer, new object());
             GrabberStatusText.Text = $"Crawl finished: {_allGrabbedFiles.Count} files discovered.";
         }
         catch (OperationCanceledException)
@@ -1567,6 +1609,7 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        _uiFlushTimer.Stop();
         DismissHoverTooltip();
         _grabberCts?.Cancel();
         _grabberCts?.Dispose();

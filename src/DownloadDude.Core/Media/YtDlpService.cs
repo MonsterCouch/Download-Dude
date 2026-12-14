@@ -111,11 +111,12 @@ public sealed class YtDlpService
             };
 
             psi.ArgumentList.Add("--newline");
+            psi.ArgumentList.Add("--progress");
             psi.ArgumentList.Add("--no-playlist");
             psi.ArgumentList.Add("--continue");
             psi.ArgumentList.Add("--no-warnings");
             psi.ArgumentList.Add("--progress-template");
-            psi.ArgumentList.Add("download:DD_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.status)s");
+            psi.ArgumentList.Add("download:DD_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.status)s|%(progress.fragment_index)s|%(progress.fragment_count)s");
             psi.ArgumentList.Add("--print");
             psi.ArgumentList.Add("after_move:DD_FILE|%(filepath)s");
 
@@ -196,6 +197,7 @@ public sealed class YtDlpService
 
             string? finalFilePath = null;
             var seg = new DownloadSegment { Index = 0, StartOffset = 0, EndOffset = -1, State = SegmentState.Active };
+            var lastEmitTs = Stopwatch.GetTimestamp();
 
             while (await proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
             {
@@ -209,6 +211,15 @@ public sealed class YtDlpService
                         var speed = ParseNullableDouble(parts[4]) ?? 0;
                         var eta = ParseNullableDouble(parts[5]);
                         var st = parts[6];
+                        var fragIdx = parts.Length >= 9 ? ParseNullableLong(parts[7]) : null;
+                        var fragCnt = parts.Length >= 9 ? ParseNullableLong(parts[8]) : null;
+
+                        // HLS/DASH fragment fallback when byte total isn't known upfront
+                        if ((total is null or <= 0) && fragIdx is > 0 && fragCnt is > 0)
+                        {
+                            total = fragCnt;
+                            dl = Math.Min(fragIdx.Value, fragCnt.Value);
+                        }
 
                         item.DownloadedBytes = dl;
                         if (total is > 0)
@@ -218,13 +229,20 @@ public sealed class YtDlpService
                         }
                         seg.DownloadedBytes = dl;
 
-                        onProgress(new DownloadProgressSnapshot(
-                            dl,
-                            item.TotalBytes,
-                            speed,
-                            eta,
-                            [seg.Clone()],
-                            st == "finished" ? "Processing stream..." : "yt-dlp stream"));
+                        if (st == "finished" || Stopwatch.GetElapsedTime(lastEmitTs).TotalMilliseconds >= 150)
+                        {
+                            lastEmitTs = Stopwatch.GetTimestamp();
+                            var detail = st == "finished"
+                                ? "Processing stream..."
+                                : (fragIdx is > 0 && fragCnt is > 0 ? $"yt-dlp fragment {fragIdx}/{fragCnt}" : "yt-dlp stream");
+                            onProgress(new DownloadProgressSnapshot(
+                                dl,
+                                item.TotalBytes,
+                                speed,
+                                eta,
+                                [seg.Clone()],
+                                detail));
+                        }
                     }
                 }
                 else if (line.StartsWith("DD_FILE|", StringComparison.Ordinal))

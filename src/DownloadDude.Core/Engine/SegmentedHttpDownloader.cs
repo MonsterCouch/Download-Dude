@@ -24,9 +24,12 @@ public sealed record DownloadProgressSnapshot(
 
 public sealed class SegmentedHttpDownloader : IDisposable
 {
+    public const string PartFileSuffix = ".ddpart";
+
     private const long MinDynamicSplitBytes = 512 * 1024; // 512 KB minimum remaining to split
     private const long MinInitialSegmentBytes = 256 * 1024; // 256 KB minimum per initial segment
-    private const int ReadBufferSize = 64 * 1024; // 64 KB read chunks
+    private const int ReadBufferSize = 64 * 1024; // 64 KB network read buffer
+    private const int WriteCoalesceSize = 512 * 1024; // 512 KB coalesced disk write buffer per worker
     private const int MaxRetriesPerSegment = 5;
 
     private readonly HttpClient _http;
@@ -60,6 +63,8 @@ public sealed class SegmentedHttpDownloader : IDisposable
         }
     }
 
+    public static string GetWorkingPath(DownloadItem item) => item.FullPath + PartFileSuffix;
+
     public async Task<HttpProbeResult> ProbeAsync(
         string url,
         IDictionary<string, string>? headers,
@@ -80,7 +85,6 @@ public sealed class SegmentedHttpDownloader : IDisposable
                 var lastMod = headResp.Content.Headers.LastModified;
                 var suggestedName = CategoryResolver.ExtractFileNameFromUrl(finalUrl, headResp.Content.Headers.ContentDisposition);
 
-                // Some servers omit Accept-Ranges on HEAD or return ContentLength only on Range GET
                 if (totalBytes is > 0 && acceptRanges)
                 {
                     return new HttpProbeResult(finalUrl, totalBytes, true, etag, lastMod, suggestedName);
@@ -169,12 +173,32 @@ public sealed class SegmentedHttpDownloader : IDisposable
         Action<DownloadProgressSnapshot> onProgress,
         CancellationToken ct)
     {
-        var probe = await ProbeAsync(item.FinalUrl ?? item.Url, item.Headers, ct).ConfigureAwait(false);
+        // Always probe original URL first if FinalUrl is absent or expired (e.g., signed CDN links like HuggingFace/S3)
+        HttpProbeResult probe;
+        if (!string.IsNullOrWhiteSpace(item.FinalUrl) && !string.Equals(item.FinalUrl, item.Url, StringComparison.Ordinal))
+        {
+            try
+            {
+                probe = await ProbeAsync(item.FinalUrl, item.Headers, ct).ConfigureAwait(false);
+            }
+            catch (HttpRequestException)
+            {
+                probe = await ProbeAsync(item.Url, item.Headers, ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            probe = await ProbeAsync(item.Url, item.Headers, ct).ConfigureAwait(false);
+        }
+
         item.FinalUrl = probe.FinalUrl;
 
-        // Determine if an existing paused download can safely resume
+        Directory.CreateDirectory(item.SaveDirectory);
+        var workingPath = GetWorkingPath(item);
+
+        // Determine if an existing paused .ddpart file can safely resume
         bool canResume = item.Segments.Count > 0
-            && File.Exists(item.FullPath)
+            && File.Exists(workingPath)
             && probe.SupportsRange
             && probe.TotalBytes.HasValue
             && item.TotalBytes == probe.TotalBytes
@@ -182,6 +206,11 @@ public sealed class SegmentedHttpDownloader : IDisposable
 
         if (!canResume)
         {
+            if (probe.TotalBytes is > 0)
+            {
+                SparseFileHelper.EnsureSufficientDiskSpace(item.SaveDirectory, probe.TotalBytes.Value);
+            }
+
             item.TotalBytes = probe.TotalBytes;
             item.SupportsRange = probe.SupportsRange;
             item.ETag = probe.ETag;
@@ -191,7 +220,6 @@ public sealed class SegmentedHttpDownloader : IDisposable
         }
         else
         {
-            // Normalize previously active/failed segments back to Pending for resume
             foreach (var seg in item.Segments)
             {
                 if (seg.EndOffset >= 0 && seg.RemainingBytes <= 0)
@@ -202,27 +230,63 @@ public sealed class SegmentedHttpDownloader : IDisposable
             item.DownloadedBytes = item.Segments.Sum(s => s.DownloadedBytes);
         }
 
-        Directory.CreateDirectory(item.SaveDirectory);
-
-        using SafeFileHandle fileHandle = File.OpenHandle(
-            item.FullPath,
+        // Open .ddpart working file so Windows Explorer / shell extensions / search indexers
+        // never lock or scan an incomplete target file while segments are actively writing.
+        bool isSparse = false;
+        using (SafeFileHandle fileHandle = File.OpenHandle(
+            workingPath,
             canResume ? FileMode.OpenOrCreate : FileMode.Create,
             FileAccess.Write,
-            FileShare.ReadWrite,
-            FileOptions.Asynchronous | FileOptions.RandomAccess);
-
-        if (item.TotalBytes is > 0 && !canResume)
+            FileShare.Read,
+            FileOptions.Asynchronous))
         {
-            RandomAccess.SetLength(fileHandle, item.TotalBytes.Value);
+            // CRITICAL: Mark file as sparse BEFORE SetLength so writing at high byte offsets
+            // (e.g., offset 21 GB of a 25 GB file) completes instantly without triggering
+            // multi-GB synchronous NTFS kernel zero-fills that freeze Explorer & Task Manager!
+            if (item.SupportsRange && item.TotalBytes is > 0)
+            {
+                isSparse = SparseFileHelper.TrySetSparse(fileHandle, enable: true);
+
+                if (isSparse)
+                {
+                    if (!canResume)
+                    {
+                        RandomAccess.SetLength(fileHandle, item.TotalBytes.Value);
+                    }
+                }
+                else if (item.TotalBytes.Value > 16L * 1024 * 1024)
+                {
+                    // Non-sparse filesystem (e.g. FAT32/exFAT) + large file: avoid high-offset zero-fill stall
+                    // by falling back to clean single-stream sequential download.
+                    item.SupportsRange = false;
+                    item.DownloadedBytes = 0;
+                    item.Segments = BuildInitialSegments(item.TotalBytes, supportsRange: false, maxConnections: 1);
+                }
+                else if (!canResume)
+                {
+                    RandomAccess.SetLength(fileHandle, item.TotalBytes.Value);
+                }
+            }
+
+            if (!item.SupportsRange || item.TotalBytes is null or <= 0)
+            {
+                await DownloadSingleStreamAsync(item, fileHandle, onProgress, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await DownloadSegmentedAsync(item, fileHandle, onProgress, ct).ConfigureAwait(false);
+            }
+
+            // All bytes 0..TotalBytes-1 are now written; clear the sparse flag so the finished
+            // file has standard NTFS attributes before renaming.
+            if (isSparse)
+            {
+                SparseFileHelper.TrySetSparse(fileHandle, enable: false);
+            }
         }
 
-        if (!item.SupportsRange || item.TotalBytes is null or <= 0)
-        {
-            await DownloadSingleStreamAsync(item, fileHandle, onProgress, ct).ConfigureAwait(false);
-            return;
-        }
-
-        await DownloadSegmentedAsync(item, fileHandle, onProgress, ct).ConfigureAwait(false);
+        // Atomically move completed .ddpart file into final destination path
+        File.Move(workingPath, item.FullPath, overwrite: true);
     }
 
     private async Task DownloadSingleStreamAsync(
@@ -231,7 +295,12 @@ public sealed class SegmentedHttpDownloader : IDisposable
         Action<DownloadProgressSnapshot> onProgress,
         CancellationToken ct)
     {
-        var seg = item.Segments.FirstOrDefault() ?? new DownloadSegment { Index = 0, StartOffset = 0, EndOffset = item.TotalBytes.HasValue ? item.TotalBytes.Value - 1 : -1 };
+        var seg = item.Segments.FirstOrDefault() ?? new DownloadSegment
+        {
+            Index = 0,
+            StartOffset = 0,
+            EndOffset = item.TotalBytes.HasValue ? item.TotalBytes.Value - 1 : -1
+        };
         if (item.Segments.Count == 0)
             item.Segments.Add(seg);
 
@@ -250,50 +319,79 @@ public sealed class SegmentedHttpDownloader : IDisposable
         }
 
         await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        var buffer = new byte[ReadBufferSize];
-        long offset = 0;
+        var writeBuf = new byte[WriteCoalesceSize];
+        int buffered = 0;
+        long committedOffset = 0;
         var speedTracker = new SpeedTracker();
         var lastReport = Stopwatch.GetTimestamp();
 
-        while (true)
+        async Task FlushBufferAsync()
         {
-            var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
-            if (read == 0)
-                break;
+            if (buffered <= 0) return;
+            await RandomAccess.WriteAsync(fileHandle, writeBuf.AsMemory(0, buffered), committedOffset, CancellationToken.None)
+                .ConfigureAwait(false);
+            committedOffset += buffered;
+            seg.DownloadedBytes = committedOffset;
+            buffered = 0;
+        }
 
-            await _rateLimiter.ThrottleAsync(read, ct).ConfigureAwait(false);
-            await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, read), offset, ct).ConfigureAwait(false);
-
-            offset += read;
-            seg.DownloadedBytes = offset;
-            item.DownloadedBytes = offset;
-            speedTracker.AddBytes(read);
-
-            if (Stopwatch.GetElapsedTime(lastReport).TotalMilliseconds >= 150)
+        try
+        {
+            while (true)
             {
-                lastReport = Stopwatch.GetTimestamp();
-                var speed = speedTracker.GetSpeedBytesPerSec();
-                double? eta = item.TotalBytes.HasValue && speed > 1
-                    ? Math.Max(0, (item.TotalBytes.Value - offset) / speed)
-                    : null;
-                onProgress(new DownloadProgressSnapshot(
-                    offset,
-                    item.TotalBytes,
-                    speed,
-                    eta,
-                    [seg.Clone()],
-                    "Single stream"));
+                var maxRead = Math.Min(ReadBufferSize, writeBuf.Length - buffered);
+                var read = await stream.ReadAsync(writeBuf.AsMemory(buffered, maxRead), ct).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+
+                await _rateLimiter.ThrottleAsync(read, ct).ConfigureAwait(false);
+                buffered += read;
+                speedTracker.AddBytes(read);
+
+                if (buffered >= WriteCoalesceSize)
+                {
+                    await FlushBufferAsync().ConfigureAwait(false);
+                }
+
+                long liveBytes = committedOffset + buffered;
+                item.DownloadedBytes = liveBytes;
+
+                if (Stopwatch.GetElapsedTime(lastReport).TotalMilliseconds >= 150)
+                {
+                    lastReport = Stopwatch.GetTimestamp();
+                    var speed = speedTracker.GetSpeedBytesPerSec();
+                    double? eta = item.TotalBytes.HasValue && speed > 1
+                        ? Math.Max(0, (item.TotalBytes.Value - liveBytes) / speed)
+                        : null;
+                    var segSnap = seg.Clone();
+                    segSnap.DownloadedBytes = liveBytes;
+                    onProgress(new DownloadProgressSnapshot(
+                        liveBytes,
+                        item.TotalBytes,
+                        speed,
+                        eta,
+                        [segSnap],
+                        "Single stream"));
+                }
             }
+
+            await FlushBufferAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await FlushBufferAsync().ConfigureAwait(false);
+            throw;
         }
 
         seg.State = SegmentState.Completed;
         if (!item.TotalBytes.HasValue)
         {
-            item.TotalBytes = offset;
-            seg.EndOffset = offset > 0 ? offset - 1 : 0;
+            item.TotalBytes = committedOffset;
+            seg.EndOffset = committedOffset > 0 ? committedOffset - 1 : 0;
         }
 
-        onProgress(new DownloadProgressSnapshot(offset, item.TotalBytes, 0, 0, [seg.Clone()], "Completed"));
+        item.DownloadedBytes = committedOffset;
+        onProgress(new DownloadProgressSnapshot(committedOffset, item.TotalBytes, 0, 0, [seg.Clone()], "Completed"));
     }
 
     private async Task DownloadSegmentedAsync(
@@ -303,11 +401,13 @@ public sealed class SegmentedHttpDownloader : IDisposable
         CancellationToken ct)
     {
         var segLock = new object();
+        // Own a private live segment list so external progress callbacks can NEVER swap it out mid-flight!
+        var activeSegments = item.Segments.Select(s => s.Clone()).ToList();
         var maxWorkers = Math.Clamp(item.MaxConnections, 1, 32);
         var speedTracker = new SpeedTracker();
+        var liveBuffered = new Dictionary<int, long>();
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-        // Background reporter timer so UI gets smooth, consistent updates
         using var reporterCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
         var reporterTask = Task.Run(async () =>
         {
@@ -316,7 +416,7 @@ public sealed class SegmentedHttpDownloader : IDisposable
                 while (!reporterCts.IsCancellationRequested)
                 {
                     await Task.Delay(150, reporterCts.Token).ConfigureAwait(false);
-                    EmitSnapshot(item, segLock, speedTracker, onProgress);
+                    EmitSnapshot(item.TotalBytes, activeSegments, segLock, liveBuffered, speedTracker, onProgress);
                 }
             }
             catch (OperationCanceledException)
@@ -326,7 +426,20 @@ public sealed class SegmentedHttpDownloader : IDisposable
         }, CancellationToken.None);
 
         var workers = Enumerable.Range(0, maxWorkers)
-            .Select(_ => Task.Run(() => WorkerLoopAsync(item, fileHandle, segLock, speedTracker, linkedCts), linkedCts.Token))
+            .Select(_ => Task.Run(async () =>
+            {
+                try
+                {
+                    await WorkerLoopAsync(item, activeSegments, fileHandle, segLock, liveBuffered, speedTracker, linkedCts)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Immediately signal sibling workers to stop on fatal error
+                    try { await linkedCts.CancelAsync().ConfigureAwait(false); } catch { }
+                    throw;
+                }
+            }, CancellationToken.None))
             .ToArray();
 
         try
@@ -337,13 +450,20 @@ public sealed class SegmentedHttpDownloader : IDisposable
         {
             await reporterCts.CancelAsync().ConfigureAwait(false);
             await reporterTask.ConfigureAwait(false);
-            EmitSnapshot(item, segLock, speedTracker, onProgress);
+
+            // Sync committed segment progress back onto item cleanly after all workers have exited
+            lock (segLock)
+            {
+                item.Segments = activeSegments.Select(s => s.Clone()).ToList();
+                item.DownloadedBytes = activeSegments.Sum(s => s.DownloadedBytes);
+            }
+
+            EmitSnapshot(item.TotalBytes, activeSegments, segLock, liveBuffered, speedTracker, onProgress);
         }
 
         // Verify all bytes accounted for
         lock (segLock)
         {
-            item.DownloadedBytes = item.Segments.Sum(s => s.DownloadedBytes);
             if (item.TotalBytes.HasValue && item.DownloadedBytes < item.TotalBytes.Value)
             {
                 throw new IOException($"Download ended incomplete ({item.DownloadedBytes}/{item.TotalBytes.Value} bytes).");
@@ -353,8 +473,10 @@ public sealed class SegmentedHttpDownloader : IDisposable
 
     private async Task WorkerLoopAsync(
         DownloadItem item,
+        List<DownloadSegment> activeSegments,
         SafeFileHandle fileHandle,
         object segLock,
+        Dictionary<int, long> liveBuffered,
         SpeedTracker speedTracker,
         CancellationTokenSource linkedCts)
     {
@@ -362,11 +484,11 @@ public sealed class SegmentedHttpDownloader : IDisposable
 
         while (!ct.IsCancellationRequested)
         {
-            var segment = AcquireOrSplitSegment(item, segLock);
+            var segment = AcquireOrSplitSegment(activeSegments, segLock);
             if (segment is null)
                 return;
 
-            await ExecuteSegmentWithRetriesAsync(item, segment, fileHandle, segLock, speedTracker, ct)
+            await ExecuteSegmentWithRetriesAsync(item, segment, fileHandle, segLock, liveBuffered, speedTracker, ct)
                 .ConfigureAwait(false);
         }
     }
@@ -374,22 +496,21 @@ public sealed class SegmentedHttpDownloader : IDisposable
     /// <summary>
     /// Claims a Pending segment, or dynamically splits the largest remaining Active segment in half (IDM-style).
     /// </summary>
-    private static DownloadSegment? AcquireOrSplitSegment(DownloadItem item, object segLock)
+    private static DownloadSegment? AcquireOrSplitSegment(List<DownloadSegment> activeSegments, object segLock)
     {
         lock (segLock)
         {
-            var pending = item.Segments.FirstOrDefault(s => s.State == SegmentState.Pending && s.RemainingBytes > 0);
+            var pending = activeSegments.FirstOrDefault(s => s.State == SegmentState.Pending && s.RemainingBytes > 0);
             if (pending is not null)
             {
                 pending.State = SegmentState.Active;
                 return pending;
             }
 
-            // Dynamic split: steal the second half of the active segment with the most bytes left
             DownloadSegment? largest = null;
             long largestRemaining = 0;
 
-            foreach (var seg in item.Segments)
+            foreach (var seg in activeSegments)
             {
                 if (seg.State == SegmentState.Active && seg.EndOffset >= 0)
                 {
@@ -414,13 +535,13 @@ public sealed class SegmentedHttpDownloader : IDisposable
 
             var newSeg = new DownloadSegment
             {
-                Index = item.Segments.Count,
+                Index = activeSegments.Count,
                 StartOffset = splitOffset,
                 EndOffset = oldEnd,
                 DownloadedBytes = 0,
                 State = SegmentState.Active
             };
-            item.Segments.Add(newSeg);
+            activeSegments.Add(newSeg);
             return newSeg;
         }
     }
@@ -430,10 +551,12 @@ public sealed class SegmentedHttpDownloader : IDisposable
         DownloadSegment segment,
         SafeFileHandle fileHandle,
         object segLock,
+        Dictionary<int, long> liveBuffered,
         SpeedTracker speedTracker,
         CancellationToken ct)
     {
-        var buffer = new byte[ReadBufferSize];
+        // Per-worker 512 KB coalescing buffer dramatically cuts NTFS IOPS & Defender minifilter overhead
+        var writeBuf = new byte[WriteCoalesceSize];
         int attempt = 0;
 
         while (true)
@@ -451,6 +574,48 @@ public sealed class SegmentedHttpDownloader : IDisposable
                 }
                 reqStart = segment.CurrentOffset;
                 reqEnd = segment.EndOffset;
+            }
+
+            int buffered = 0;
+
+            async Task FlushWriteBufferAsync()
+            {
+                if (buffered <= 0) return;
+
+                int bytesToCommit;
+                long writeOffset;
+                lock (segLock)
+                {
+                    var remainingNow = segment.RemainingBytes;
+                    if (remainingNow <= 0)
+                    {
+                        buffered = 0;
+                        liveBuffered[segment.Index] = 0;
+                        return;
+                    }
+                    bytesToCommit = (int)Math.Min(buffered, remainingNow);
+                    writeOffset = segment.CurrentOffset;
+                    segment.DownloadedBytes += bytesToCommit;
+                    liveBuffered[segment.Index] = 0;
+                }
+
+                try
+                {
+                    await RandomAccess.WriteAsync(fileHandle, writeBuf.AsMemory(0, bytesToCommit), writeOffset, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    lock (segLock)
+                    {
+                        segment.DownloadedBytes -= bytesToCommit;
+                    }
+                    throw;
+                }
+                finally
+                {
+                    buffered = 0;
+                }
             }
 
             try
@@ -471,77 +636,59 @@ public sealed class SegmentedHttpDownloader : IDisposable
                 }
 
                 await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                attempt = 0; // reset retry counter once stream opens
+                attempt = 0;
 
                 while (true)
                 {
-                    long allowedToRead;
-                    long writeOffset;
+                    long remainingUnbuffered;
                     lock (segLock)
                     {
-                        allowedToRead = segment.RemainingBytes;
-                        writeOffset = segment.CurrentOffset;
-                        if (allowedToRead <= 0)
-                        {
-                            segment.State = SegmentState.Completed;
-                            return;
-                        }
+                        remainingUnbuffered = segment.RemainingBytes - buffered;
+                        if (remainingUnbuffered <= 0)
+                            break;
                     }
 
-                    var toRead = (int)Math.Min(buffer.Length, allowedToRead);
-                    var read = await stream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+                    int spaceLeft = writeBuf.Length - buffered;
+                    if (spaceLeft <= 0)
+                    {
+                        await FlushWriteBufferAsync().ConfigureAwait(false);
+                        continue;
+                    }
+
+                    int toRead = (int)Math.Min(Math.Min(ReadBufferSize, spaceLeft), remainingUnbuffered);
+                    int read = await stream.ReadAsync(writeBuf.AsMemory(buffered, toRead), ct).ConfigureAwait(false);
                     if (read == 0)
                         break;
 
                     await _rateLimiter.ThrottleAsync(read, ct).ConfigureAwait(false);
 
-                    // Re-check boundary in case another worker dynamically shrunk our EndOffset while reading
-                    int bytesToCommit;
+                    buffered += read;
+                    speedTracker.AddBytes(read);
+
+                    bool shouldFlush;
                     lock (segLock)
                     {
-                        var remainingNow = segment.RemainingBytes;
-                        if (remainingNow <= 0)
-                        {
-                            segment.State = SegmentState.Completed;
-                            return;
-                        }
-                        bytesToCommit = (int)Math.Min(read, remainingNow);
-                        writeOffset = segment.CurrentOffset;
-                        segment.DownloadedBytes += bytesToCommit;
+                        var maxAllowed = segment.RemainingBytes;
+                        if (buffered > maxAllowed)
+                            buffered = (int)Math.Max(0, maxAllowed);
+                        liveBuffered[segment.Index] = buffered;
+                        shouldFlush = buffered >= WriteCoalesceSize || buffered >= maxAllowed;
                     }
 
-                    try
+                    if (shouldFlush)
                     {
-                        await RandomAccess.WriteAsync(fileHandle, buffer.AsMemory(0, bytesToCommit), writeOffset, CancellationToken.None)
-                            .ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        lock (segLock)
-                        {
-                            segment.DownloadedBytes -= bytesToCommit;
-                        }
-                        throw;
-                    }
-
-                    speedTracker.AddBytes(bytesToCommit);
-
-                    lock (segLock)
-                    {
-                        if (segment.RemainingBytes <= 0)
-                        {
-                            segment.State = SegmentState.Completed;
-                            return;
-                        }
+                        await FlushWriteBufferAsync().ConfigureAwait(false);
                     }
                 }
 
-                // Stream closed before EndOffset reached — loop to resume from CurrentOffset if needed
+                await FlushWriteBufferAsync().ConfigureAwait(false);
+
                 lock (segLock)
                 {
                     if (segment.RemainingBytes <= 0)
                     {
                         segment.State = SegmentState.Completed;
+                        liveBuffered.Remove(segment.Index);
                         return;
                     }
                 }
@@ -549,8 +696,11 @@ public sealed class SegmentedHttpDownloader : IDisposable
             }
             catch (OperationCanceledException)
             {
+                // Persist whatever bytes were already downloaded in RAM before pausing
+                try { await FlushWriteBufferAsync().ConfigureAwait(false); } catch { }
                 lock (segLock)
                 {
+                    liveBuffered.Remove(segment.Index);
                     if (segment.State == SegmentState.Active)
                         segment.State = SegmentState.Pending;
                 }
@@ -558,14 +708,17 @@ public sealed class SegmentedHttpDownloader : IDisposable
             }
             catch (Exception) when (attempt < MaxRetriesPerSegment)
             {
+                try { await FlushWriteBufferAsync().ConfigureAwait(false); } catch { }
                 attempt++;
                 var backoffMs = Math.Min(8000, 400 * (1 << (attempt - 1)));
                 await Task.Delay(backoffMs, ct).ConfigureAwait(false);
             }
             catch
             {
+                try { await FlushWriteBufferAsync().ConfigureAwait(false); } catch { }
                 lock (segLock)
                 {
+                    liveBuffered.Remove(segment.Index);
                     segment.State = SegmentState.Failed;
                 }
                 throw;
@@ -574,30 +727,43 @@ public sealed class SegmentedHttpDownloader : IDisposable
     }
 
     private static void EmitSnapshot(
-        DownloadItem item,
+        long? totalBytes,
+        List<DownloadSegment> activeSegments,
         object segLock,
+        Dictionary<int, long> liveBuffered,
         SpeedTracker speedTracker,
         Action<DownloadProgressSnapshot> onProgress)
     {
-        long downloaded;
-        int activeCount;
+        long downloaded = 0;
+        int activeCount = 0;
         List<DownloadSegment> cloned;
         lock (segLock)
         {
-            downloaded = item.Segments.Sum(s => s.DownloadedBytes);
-            activeCount = item.Segments.Count(s => s.State == SegmentState.Active);
-            cloned = item.Segments.Select(s => s.Clone()).ToList();
+            cloned = new List<DownloadSegment>(activeSegments.Count);
+            foreach (var s in activeSegments)
+            {
+                var c = s.Clone();
+                if (liveBuffered.TryGetValue(s.Index, out var buf) && buf > 0)
+                {
+                    var maxLen = c.TotalLength;
+                    c.DownloadedBytes = maxLen >= 0
+                        ? Math.Min(maxLen, c.DownloadedBytes + buf)
+                        : c.DownloadedBytes + buf;
+                }
+                downloaded += c.DownloadedBytes;
+                if (c.State == SegmentState.Active) activeCount++;
+                cloned.Add(c);
+            }
         }
 
-        item.DownloadedBytes = downloaded;
         var speed = speedTracker.GetSpeedBytesPerSec();
-        double? eta = item.TotalBytes.HasValue && speed > 1
-            ? Math.Max(0, (item.TotalBytes.Value - downloaded) / speed)
+        double? eta = totalBytes.HasValue && speed > 1
+            ? Math.Max(0, (totalBytes.Value - downloaded) / speed)
             : null;
 
         onProgress(new DownloadProgressSnapshot(
             downloaded,
-            item.TotalBytes,
+            totalBytes,
             speed,
             eta,
             cloned,

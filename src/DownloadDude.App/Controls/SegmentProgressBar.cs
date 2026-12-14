@@ -64,7 +64,10 @@ public sealed class SegmentProgressBar : Grid
                 ? Math.Clamp((double)(seg.EndOffset + 1) / _totalBytes * width, xStart, width)
                 : width;
 
-            double segDownloaded = Math.Clamp((double)seg.DownloadedBytes / _totalBytes * width, 0, xEnd - xStart);
+            double segWidth = Math.Max(0, xEnd - xStart);
+            double segDownloaded = Math.Clamp((double)seg.DownloadedBytes / _totalBytes * width, 0, segWidth);
+            if (seg.DownloadedBytes > 0 && segDownloaded < 2.0 && segWidth >= 2.0)
+                segDownloaded = 2.0; // ensure active segments on multi-GB files remain immediately visible
 
             if (segDownloaded > 0.5)
             {
@@ -74,9 +77,9 @@ public sealed class SegmentProgressBar : Grid
                 AddRect(xStart, segDownloaded, height, brush);
 
                 // Tiny orange glowing tip on active download heads so you can watch chunks race
-                if (seg.State == SegmentState.Active && _status == DownloadStatus.Downloading && segDownloaded > 3)
+                if (seg.State == SegmentState.Active && _status == DownloadStatus.Downloading && segDownloaded >= 2.0)
                 {
-                    AddRect(xStart + segDownloaded - 2.5, 2.5, height, ActiveTipBrush);
+                    AddRect(xStart + Math.Max(0, segDownloaded - 2.5), Math.Min(2.5, segDownloaded), height, ActiveTipBrush);
                 }
             }
 

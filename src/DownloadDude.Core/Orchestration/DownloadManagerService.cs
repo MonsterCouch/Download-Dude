@@ -14,9 +14,11 @@ public sealed class DownloadManagerService : IDisposable
     private readonly SegmentedHttpDownloader _httpDownloader;
     private readonly YtDlpService _ytDlpService;
 
+    private sealed record ActiveJob(CancellationTokenSource Cts, TaskCompletionSource Done);
+
     private readonly ConcurrentDictionary<string, DownloadItem> _items = new();
     private readonly ConcurrentDictionary<string, DownloadQueue> _queues = new();
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeCts = new();
+    private readonly ConcurrentDictionary<string, ActiveJob> _activeJobs = new();
     private readonly ConcurrentQueue<string> _pendingQueue = new();
     private readonly SemaphoreSlim _slotSignal = new(0);
     private readonly CancellationTokenSource _serviceCts = new();
@@ -233,8 +235,9 @@ public sealed class DownloadManagerService : IDisposable
         };
 
         _items[item.Id] = item;
-        await _repository.UpsertDownloadAsync(item, ct).ConfigureAwait(false);
-        ItemAdded?.Invoke(item);
+        var addedSnap = item.CloneSnapshot();
+        await _repository.UpsertDownloadAsync(addedSnap, ct).ConfigureAwait(false);
+        ItemAdded?.Invoke(addedSnap);
 
         if (shouldQueue)
         {
@@ -269,10 +272,11 @@ public sealed class DownloadManagerService : IDisposable
         if (!_items.TryGetValue(id, out var item))
             return;
 
-        if (_activeCts.TryRemove(id, out var cts))
+        if (_activeJobs.TryGetValue(id, out var job))
         {
-            await cts.CancelAsync().ConfigureAwait(false);
-            cts.Dispose();
+            try { await job.Cts.CancelAsync().ConfigureAwait(false); } catch (ObjectDisposedException) { }
+            // Wait briefly for the worker to flush RAM buffer and close its file handle cleanly
+            try { await job.Done.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
         }
 
         if (item.Status is DownloadStatus.Downloading or DownloadStatus.Probing or DownloadStatus.Queued or DownloadStatus.Merging)
@@ -281,8 +285,8 @@ public sealed class DownloadManagerService : IDisposable
             item.SpeedBytesPerSec = 0;
             item.EtaSeconds = null;
             item.StatusDetail = "Paused";
-            await _repository.UpsertDownloadAsync(item).ConfigureAwait(false);
-            ItemUpdated?.Invoke(item);
+            await _repository.UpsertDownloadAsync(item.CloneSnapshot()).ConfigureAwait(false);
+            ItemUpdated?.Invoke(item.CloneSnapshot());
         }
     }
 
@@ -304,8 +308,9 @@ public sealed class DownloadManagerService : IDisposable
         item.Status = DownloadStatus.Queued;
         item.ErrorMessage = null;
         item.StatusDetail = "Queued";
-        await _repository.UpsertDownloadAsync(item).ConfigureAwait(false);
-        ItemUpdated?.Invoke(item);
+        var resumedSnap = item.CloneSnapshot();
+        await _repository.UpsertDownloadAsync(resumedSnap).ConfigureAwait(false);
+        ItemUpdated?.Invoke(resumedSnap);
 
         _pendingQueue.Enqueue(id);
         TryPumpQueue();
@@ -334,12 +339,19 @@ public sealed class DownloadManagerService : IDisposable
         if (_items.TryRemove(id, out var item))
         {
             await _repository.DeleteDownloadAsync(id).ConfigureAwait(false);
-            if (deleteFileOnDisk && File.Exists(item.FullPath))
+            if (deleteFileOnDisk)
             {
-                try { File.Delete(item.FullPath); } catch { }
+                TryDeleteFile(item.FullPath);
+                TryDeleteFile(SegmentedHttpDownloader.GetWorkingPath(item));
             }
             ItemRemoved?.Invoke(id);
         }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        if (!File.Exists(path)) return;
+        try { File.Delete(path); } catch { }
     }
 
     public async Task PauseAllAsync()
@@ -403,7 +415,7 @@ public sealed class DownloadManagerService : IDisposable
                 if (!_items.TryGetValue(nextId, out var item) || item.Status != DownloadStatus.Queued)
                     continue;
 
-                if (_activeCts.ContainsKey(nextId))
+                if (_activeJobs.ContainsKey(nextId))
                     continue;
 
                 var q = _queues.GetValueOrDefault(item.QueueId);
@@ -478,21 +490,26 @@ public sealed class DownloadManagerService : IDisposable
     private async Task RunDownloadJobAsync(DownloadItem item)
     {
         using var jobCts = CancellationTokenSource.CreateLinkedTokenSource(_serviceCts.Token);
-        if (!_activeCts.TryAdd(item.Id, jobCts))
+        var doneTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeJob = new ActiveJob(jobCts, doneTcs);
+
+        if (!_activeJobs.TryAdd(item.Id, activeJob))
         {
             DecrementActive(item.QueueId);
             return;
         }
 
         long lastPersistTs = Stopwatch.GetTimestamp();
+        int checkpointInFlight = 0;
 
         try
         {
             item.Status = DownloadStatus.Probing;
             item.ErrorMessage = null;
             item.StatusDetail = item.Kind == DownloadKind.MediaYtDlp ? "Starting yt-dlp..." : "Connecting...";
-            await _repository.UpsertDownloadAsync(item).ConfigureAwait(false);
-            ItemUpdated?.Invoke(item);
+            var probeSnap = item.CloneSnapshot();
+            await _repository.UpsertDownloadAsync(probeSnap).ConfigureAwait(false);
+            ItemUpdated?.Invoke(probeSnap);
 
             void HandleProgress(DownloadProgressSnapshot snap)
             {
@@ -506,12 +523,20 @@ public sealed class DownloadManagerService : IDisposable
                 item.Segments = snap.Segments;
                 item.StatusDetail = snap.StatusDetail;
 
-                ItemUpdated?.Invoke(item);
+                var uiSnap = item.CloneSnapshot();
+                ItemUpdated?.Invoke(uiSnap);
 
-                if (Stopwatch.GetElapsedTime(lastPersistTs).TotalSeconds >= 2.0)
+                // Non-overlapping SQLite checkpoint every 2.5 seconds using an immutable snapshot
+                if (Stopwatch.GetElapsedTime(lastPersistTs).TotalSeconds >= 2.5 &&
+                    Interlocked.CompareExchange(ref checkpointInFlight, 1, 0) == 0)
                 {
                     lastPersistTs = Stopwatch.GetTimestamp();
-                    _ = _repository.UpsertDownloadAsync(item);
+                    _ = Task.Run(async () =>
+                    {
+                        try { await _repository.UpsertDownloadAsync(uiSnap).ConfigureAwait(false); }
+                        catch { /* best-effort checkpoint */ }
+                        finally { Volatile.Write(ref checkpointInFlight, 0); }
+                    });
                 }
             }
 
@@ -523,7 +548,7 @@ public sealed class DownloadManagerService : IDisposable
                     status =>
                     {
                         item.Status = status;
-                        ItemUpdated?.Invoke(item);
+                        ItemUpdated?.Invoke(item.CloneSnapshot());
                     },
                     jobCts.Token).ConfigureAwait(false);
             }
@@ -537,8 +562,9 @@ public sealed class DownloadManagerService : IDisposable
             item.EtaSeconds = 0;
             item.CompletedAtUtc = DateTimeOffset.UtcNow;
             item.StatusDetail = "Completed";
-            await _repository.UpsertDownloadAsync(item).ConfigureAwait(false);
-            ItemUpdated?.Invoke(item);
+            var doneSnap = item.CloneSnapshot();
+            await _repository.UpsertDownloadAsync(doneSnap).ConfigureAwait(false);
+            ItemUpdated?.Invoke(doneSnap);
 
             CheckQueueCompletion(item.QueueId);
         }
@@ -551,8 +577,9 @@ public sealed class DownloadManagerService : IDisposable
             }
             item.SpeedBytesPerSec = 0;
             item.EtaSeconds = null;
-            await _repository.UpsertDownloadAsync(item).ConfigureAwait(false);
-            ItemUpdated?.Invoke(item);
+            var pausedSnap = item.CloneSnapshot();
+            await _repository.UpsertDownloadAsync(pausedSnap).ConfigureAwait(false);
+            ItemUpdated?.Invoke(pausedSnap);
         }
         catch (Exception ex)
         {
@@ -561,13 +588,15 @@ public sealed class DownloadManagerService : IDisposable
             item.EtaSeconds = null;
             item.ErrorMessage = ex.Message;
             item.StatusDetail = $"Error: {ex.Message}";
-            await _repository.UpsertDownloadAsync(item).ConfigureAwait(false);
-            ItemUpdated?.Invoke(item);
+            var errSnap = item.CloneSnapshot();
+            await _repository.UpsertDownloadAsync(errSnap).ConfigureAwait(false);
+            ItemUpdated?.Invoke(errSnap);
         }
         finally
         {
-            _activeCts.TryRemove(item.Id, out _);
+            _activeJobs.TryRemove(item.Id, out _);
             DecrementActive(item.QueueId);
+            doneTcs.TrySetResult();
             TryPumpQueue();
         }
     }
@@ -613,11 +642,11 @@ public sealed class DownloadManagerService : IDisposable
         if (_disposed) return;
         _disposed = true;
         _serviceCts.Cancel();
-        foreach (var kv in _activeCts)
+        foreach (var kv in _activeJobs)
         {
-            try { kv.Value.Cancel(); kv.Value.Dispose(); } catch { }
+            try { kv.Value.Cts.Cancel(); } catch { }
         }
-        _activeCts.Clear();
+        _activeJobs.Clear();
         _httpDownloader.Dispose();
         _repository.Dispose();
         _slotSignal.Dispose();
