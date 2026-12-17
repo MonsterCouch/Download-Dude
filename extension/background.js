@@ -56,9 +56,26 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
 });
 
+// Track download IDs we've already handled in this service worker session
+const handledDownloadIds = new Set();
+
 // Intercept standard Chrome downloads and hand off to DownloadDude
 // Pauses Chrome's download immediately so DownloadDude can auto-launch if closed without creating duplicate files.
 chrome.downloads.onCreated.addListener(async (downloadItem) => {
+  // CRITICAL: On Chrome startup, Chrome replays chrome.downloads.onCreated for EVERY historical
+  // entry in chrome://downloads! Ignore anything that isn't a brand-new, actively in-progress download.
+  if (!downloadItem || downloadItem.state !== "in_progress" || downloadItem.endTime) return;
+
+  const startedAt = downloadItem.startTime ? Date.parse(downloadItem.startTime) : NaN;
+  if (Number.isFinite(startedAt) && Date.now() - startedAt > 15000) return;
+
+  if (handledDownloadIds.has(downloadItem.id)) return;
+  handledDownloadIds.add(downloadItem.id);
+  if (handledDownloadIds.size > 500) {
+    const oldest = handledDownloadIds.values().next().value;
+    handledDownloadIds.delete(oldest);
+  }
+
   const url = downloadItem.finalUrl || downloadItem.url;
   if (!url || !/^https?:\/\//i.test(url)) return;
 
