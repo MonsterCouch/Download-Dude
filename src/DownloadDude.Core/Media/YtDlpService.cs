@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using DownloadDude.Core.Engine;
 using DownloadDude.Core.Models;
+using DownloadDude.Core.Utilities;
 
 namespace DownloadDude.Core.Media;
 
@@ -174,6 +175,7 @@ public sealed class YtDlpService
             AppendHeaders(psi, item.Headers);
             psi.ArgumentList.Add(item.Url);
 
+            AppLogger.Info("YtDlp", $"Starting download format={format} url={item.Url}");
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start yt-dlp.");
 
             using var cancelReg = ct.Register(() =>

@@ -289,6 +289,19 @@ public sealed class CoreEngineTests : IDisposable
         Assert.True(sw.ElapsedMilliseconds < 2000, $"Sparse high-offset write took {sw.ElapsedMilliseconds}ms (expected instant, no zero-fill!)");
     }
 
+    [Fact]
+    public void AppLogger_WritesAndReadsRecentEntries_WithoutLocking()
+    {
+        var logDir = Path.Combine(_tempDir, "logs");
+        DownloadDude.Core.Utilities.AppLogger.Configure("testlog", logDir);
+        DownloadDude.Core.Utilities.AppLogger.Info("Test", "Hello DownloadDude log");
+        DownloadDude.Core.Utilities.AppLogger.Error("Test", "Sample error", new InvalidOperationException("boom"));
+
+        var recent = DownloadDude.Core.Utilities.AppLogger.ReadRecentLines(50);
+        Assert.Contains("Hello DownloadDude log", recent);
+        Assert.Contains("InvalidOperationException: boom", recent);
+    }
+
     private static byte[] CreateDeterministicPayload(int size, int seed = 42)
     {
         var data = new byte[size];

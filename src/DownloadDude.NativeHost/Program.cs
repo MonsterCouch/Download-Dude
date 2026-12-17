@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using DownloadDude.Core.Models;
 using DownloadDude.Core.Orchestration;
+using DownloadDude.Core.Utilities;
 
 namespace DownloadDude.NativeHost;
 
@@ -13,6 +14,7 @@ internal static class Program
 
     private static async Task<int> Main()
     {
+        AppLogger.Configure("nativehost");
         using var stdin = Console.OpenStandardInput();
         using var stdout = Console.OpenStandardOutput();
 
@@ -28,10 +30,16 @@ internal static class Program
                 var request = JsonSerializer.Deserialize<IpcRequest>(rawMessage, IpcConstants.JsonOptions)
                     ?? new IpcRequest { Action = "ping" };
 
+                if (request.Action is not ("ping" or "sniffed_media"))
+                    AppLogger.Info("NativeHost", $"Received action={request.Action} url={request.Url} batchCount={request.BatchUrls?.Count ?? 0}");
+
                 response = await ForwardToDesktopAppAsync(request).ConfigureAwait(false);
+                if (!response.Ok && request.Action is not ("ping" or "sniffed_media"))
+                    AppLogger.Warn("NativeHost", $"Action {request.Action} returned Ok=false: {response.Message}");
             }
             catch (Exception ex)
             {
+                AppLogger.Error("NativeHost", "Failed processing Chrome native message", ex);
                 response = new IpcResponse { Ok = false, Message = ex.Message };
             }
 
@@ -101,8 +109,12 @@ internal static class Program
 
             var exe = FindDesktopAppExecutable();
             if (exe is null)
+            {
+                AppLogger.Error("NativeHost", "Auto-launch failed: DownloadDude.App.exe not found.");
                 return false;
+            }
 
+            AppLogger.Info("NativeHost", $"Auto-launching desktop app: {exe}");
             Process.Start(new ProcessStartInfo(exe)
             {
                 UseShellExecute = true,
