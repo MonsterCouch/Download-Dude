@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using DownloadDude.Core.Models;
+using DownloadDude.Core.Utilities;
 using Microsoft.Win32.SafeHandles;
 
 namespace DownloadDude.Core.Engine;
@@ -246,6 +247,7 @@ public sealed class SegmentedHttpDownloader : IDisposable
             if (item.SupportsRange && item.TotalBytes is > 0)
             {
                 isSparse = SparseFileHelper.TrySetSparse(fileHandle, enable: true);
+                AppLogger.Info("HttpEngine", $"Starting '{item.FileName}' ({FormatHelper.FormatBytes(item.TotalBytes)}, range=True, sparse={isSparse}, resume={canResume}, segs={item.Segments.Count})");
 
                 if (isSparse)
                 {
@@ -256,8 +258,7 @@ public sealed class SegmentedHttpDownloader : IDisposable
                 }
                 else if (item.TotalBytes.Value > 16L * 1024 * 1024)
                 {
-                    // Non-sparse filesystem (e.g. FAT32/exFAT) + large file: avoid high-offset zero-fill stall
-                    // by falling back to clean single-stream sequential download.
+                    AppLogger.Warn("HttpEngine", $"Sparse file unsupported on target drive for large file '{item.FileName}'; falling back to single stream.");
                     item.SupportsRange = false;
                     item.DownloadedBytes = 0;
                     item.Segments = BuildInitialSegments(item.TotalBytes, supportsRange: false, maxConnections: 1);
@@ -266,6 +267,10 @@ public sealed class SegmentedHttpDownloader : IDisposable
                 {
                     RandomAccess.SetLength(fileHandle, item.TotalBytes.Value);
                 }
+            }
+            else
+            {
+                AppLogger.Info("HttpEngine", $"Starting '{item.FileName}' ({FormatHelper.FormatBytes(item.TotalBytes)}, single-stream)");
             }
 
             if (!item.SupportsRange || item.TotalBytes is null or <= 0)

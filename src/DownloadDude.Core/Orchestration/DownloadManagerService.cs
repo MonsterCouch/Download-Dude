@@ -4,6 +4,7 @@ using DownloadDude.Core.Engine;
 using DownloadDude.Core.Media;
 using DownloadDude.Core.Models;
 using DownloadDude.Core.Storage;
+using DownloadDude.Core.Utilities;
 
 namespace DownloadDude.Core.Orchestration;
 
@@ -237,6 +238,7 @@ public sealed class DownloadManagerService : IDisposable
         _items[item.Id] = item;
         var addedSnap = item.CloneSnapshot();
         await _repository.UpsertDownloadAsync(addedSnap, ct).ConfigureAwait(false);
+        AppLogger.Info("Manager", $"Enqueued [{item.Kind}] '{item.FileName}' -> queue={item.QueueId} start={shouldQueue} url={item.Url}");
         ItemAdded?.Invoke(addedSnap);
 
         if (shouldQueue)
@@ -564,6 +566,7 @@ public sealed class DownloadManagerService : IDisposable
             item.StatusDetail = "Completed";
             var doneSnap = item.CloneSnapshot();
             await _repository.UpsertDownloadAsync(doneSnap).ConfigureAwait(false);
+            AppLogger.Info("Manager", $"Completed '{item.FileName}' ({FormatHelper.FormatBytes(item.TotalBytes)}) -> {item.FullPath}");
             ItemUpdated?.Invoke(doneSnap);
 
             CheckQueueCompletion(item.QueueId);
@@ -579,6 +582,7 @@ public sealed class DownloadManagerService : IDisposable
             item.EtaSeconds = null;
             var pausedSnap = item.CloneSnapshot();
             await _repository.UpsertDownloadAsync(pausedSnap).ConfigureAwait(false);
+            AppLogger.Info("Manager", $"Paused '{item.FileName}' at {FormatHelper.FormatBytes(item.DownloadedBytes)}/{FormatHelper.FormatBytes(item.TotalBytes)}");
             ItemUpdated?.Invoke(pausedSnap);
         }
         catch (Exception ex)
@@ -590,6 +594,7 @@ public sealed class DownloadManagerService : IDisposable
             item.StatusDetail = $"Error: {ex.Message}";
             var errSnap = item.CloneSnapshot();
             await _repository.UpsertDownloadAsync(errSnap).ConfigureAwait(false);
+            AppLogger.Error("Manager", $"Failed '{item.FileName}' ({item.Url})", ex);
             ItemUpdated?.Invoke(errSnap);
         }
         finally

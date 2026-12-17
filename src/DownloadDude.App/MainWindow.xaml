@@ -925,11 +925,29 @@
                                 <TextBlock Text="Chrome Extension &amp; Native Bridge" FontSize="15" FontWeight="SemiBold" />
                                 <TextBlock Text="Named Pipe IPC server (DownloadDude.Pipe.v1) is running automatically while DownloadDude is open."
                                            FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                                <TextBlock Text="To connect Chrome: 1) Open chrome://extensions, enable Developer Mode, and click 'Load unpacked' on the extension/ folder. 2) Copy the generated Extension ID and run scripts\register-chrome-host.ps1."
+                                <TextBlock Text="To connect Chrome: 1) Open chrome://extensions, enable Developer Mode, and click 'Load unpacked' on the extension/ folder. 2) Run scripts\register-chrome-host.ps1 (auto-detects your Extension ID)."
                                            FontSize="12" TextWrapping="Wrap" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button Content="Open extension/ Folder" Click="OpenExtensionFolder_Click" />
                                 </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="8" Padding="16">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="Logs &amp; Diagnostics" FontSize="15" FontWeight="SemiBold" />
+                                <TextBlock x:Name="LogPathText" FontSize="12" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button Content="Open Logs Folder" Click="OpenLogsFolder_Click" />
+                                    <Button Content="Refresh Recent Logs" Click="RefreshLogs_Click" />
+                                </StackPanel>
+                                <TextBox x:Name="RecentLogsBox" IsReadOnly="True" AcceptsReturn="True"
+                                         FontFamily="Consolas" FontSize="11" Height="180"
+                                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                         ScrollViewer.HorizontalScrollBarVisibility="Auto" />
                             </StackPanel>
                         </Border>
                     </StackPanel>

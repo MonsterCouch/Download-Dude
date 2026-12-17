@@ -5,6 +5,7 @@ using DownloadDude.App.ViewModels;
 using DownloadDude.Core.Engine;
 using DownloadDude.Core.Models;
 using DownloadDude.Core.Orchestration;
+using DownloadDude.Core.Utilities;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
@@ -121,6 +122,9 @@ public sealed partial class MainWindow : Window
 
     private async Task<IpcResponse> HandleIpcRequestAsync(IpcRequest req)
     {
+        if (req.Action is not ("ping" or "sniffed_media"))
+            AppLogger.Info("IPC", $"Received action={req.Action} url={req.Url} batchCount={req.BatchUrls?.Count ?? 0}");
+
         switch (req.Action.ToLowerInvariant())
         {
             case "ping":
@@ -1494,6 +1498,9 @@ public sealed partial class MainWindow : Window
         ToolsStatusText.Text =
             $"yt-dlp.exe: {(ytDlp ?? "NOT FOUND (run scripts\\fetch-tools.ps1)")}\n" +
             $"ffmpeg.exe: {(ffmpeg ?? "NOT FOUND (run scripts\\fetch-tools.ps1)")}";
+
+        LogPathText.Text = $"Log folder: {AppLogger.LogsDirectory}\nDaily rotating logs (downloaddude-*.log & nativehost-*.log, 14-day retention).";
+        RecentLogsBox.Text = AppLogger.ReadRecentLines(120);
     }
 
     private async void SaveSettings_Click(object sender, RoutedEventArgs e)
@@ -1547,6 +1554,17 @@ public sealed partial class MainWindow : Window
         var dir = FindWorkspaceSubfolder("extension");
         if (Directory.Exists(dir))
             Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+    }
+
+    private void OpenLogsFolder_Click(object sender, RoutedEventArgs e)
+    {
+        Directory.CreateDirectory(AppLogger.LogsDirectory);
+        Process.Start(new ProcessStartInfo("explorer.exe", AppLogger.LogsDirectory) { UseShellExecute = true });
+    }
+
+    private void RefreshLogs_Click(object sender, RoutedEventArgs e)
+    {
+        RecentLogsBox.Text = AppLogger.ReadRecentLines(150);
     }
 
     // === HELPERS ===
